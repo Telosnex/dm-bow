@@ -7,9 +7,15 @@
 // tests.
 //
 // Usage: dart kunit/run.dart [dm-bow.c]
+//        dart kunit/run.dart --builder-key
 // The default driver is ../src/dm-bow.c. Pass another copy, for example
 // ../upstream/dm-bow.c, to see a test fail before its fix. Every file in
-// kunit/suites/ is built into the one test kernel.
+// kunit/suites/ is built into the one test kernel. --builder-key prints the
+// builder image tag and exits; CI uses it as its cache key.
+//
+// QEMU acceleration: HVF on macOS. On an arm64 Linux host, KVM when /dev/kvm
+// can be opened, otherwise TCG with -cpu max, which also has 16 KiB pages.
+// KUNIT_ACCEL=hvf|kvm|tcg overrides the choice.
 //
 // The Linux source archive is cached in $XDG_CACHE_HOME/dm-bow,
 // ~/Library/Caches/dm-bow on macOS, or ~/.cache/dm-bow on Linux.
@@ -21,6 +27,7 @@
 // 16 runs at once take about 9 s.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 const _kLinux =
@@ -37,6 +44,8 @@ const _kBuilderPackages =
     'bc bison build-essential ca-certificates flex libelf-dev libssl-dev '
     'xz-utils';
 const _kTimeout = Duration(minutes: 2);
+// TCG emulates every instruction, so the VM runs much slower.
+const _kTcgTimeout = Duration(minutes: 10);
 const _kSlots = 16;
 
 // Builds the kernel tree in the builder image. The test file is empty, so
@@ -68,9 +77,13 @@ cp arch/arm64/boot/Image /out/Image
 ''';
 
 Future<void> main(List<String> args) async {
-  if (!Platform.isMacOS) throw UnsupportedError('Requires macOS HVF');
   if (args.length > 1) throw ArgumentError('Usage: run.dart [dm-bow.c]');
   final bow = File.fromUri(Platform.script).parent.parent;
+  if (args.firstOrNull == '--builder-key') {
+    stdout.writeln(await _builderTag(bow));
+    return;
+  }
+  final accel = _accel();
   final driver = File(args.isEmpty ? '${bow.path}/src/dm-bow.c' : args.single);
   final cache = Directory(
     Platform.environment['XDG_CACHE_HOME'] != null
@@ -82,9 +95,11 @@ Future<void> main(List<String> args) async {
   final clock = Stopwatch()..start();
   void phase(String name) =>
       stderr.writeln('kunit: $name at ${clock.elapsedMilliseconds} ms');
-  final linux = await _linux(cache);
-  phase('linux archive checked');
-  final builder = await _builder(cache, linux, bow);
+  final builder = await _builder(cache, bow, () async {
+    final linux = await _linux(cache);
+    phase('linux archive checked');
+    return linux;
+  });
   phase('builder image ready');
   final slot = await _slot(cache);
   phase('slot acquired');
@@ -130,11 +145,12 @@ Future<void> main(List<String> args) async {
     if (await build.exitCode != 0) throw StateError('Test kernel build failed');
     phase('test kernel built');
 
+    stderr.writeln('kunit: QEMU accel=$accel');
     final vm = await Process.start('qemu-system-aarch64', [
       '-machine',
-      'virt,accel=hvf',
+      'virt,accel=$accel',
       '-cpu',
-      'host',
+      accel == 'tcg' ? 'max' : 'host',
       '-smp',
       '2',
       '-m',
@@ -165,7 +181,10 @@ Future<void> main(List<String> args) async {
           if (results) stdout.writeln(line);
         });
     final stderrDone = vm.stderr.forEach(stderr.add);
-    final timer = Timer(_kTimeout, () => vm.kill(.sigkill));
+    final timer = Timer(
+      accel == 'tcg' ? _kTcgTimeout : _kTimeout,
+      () => vm.kill(.sigkill),
+    );
     final code = await vm.exitCode;
     phase('QEMU finished');
     timer.cancel();
@@ -188,6 +207,32 @@ Future<void> main(List<String> args) async {
   } finally {
     work.deleteSync(recursive: true);
     slot.closeSync();
+  }
+}
+
+/// Picks the QEMU accelerator: hvf, kvm or tcg.
+String _accel() {
+  final forced = Platform.environment['KUNIT_ACCEL'];
+  if (forced != null && forced.isNotEmpty) {
+    if (!const ['hvf', 'kvm', 'tcg'].contains(forced)) {
+      throw ArgumentError('KUNIT_ACCEL must be hvf, kvm or tcg: $forced');
+    }
+    return forced;
+  }
+  if (Platform.isMacOS) return 'hvf';
+  if (Platform.isLinux && Abi.current() == Abi.linuxArm64 && _kvmUsable()) {
+    return 'kvm';
+  }
+  return 'tcg';
+}
+
+/// True when this user can open /dev/kvm for reading and writing.
+bool _kvmUsable() {
+  try {
+    File('/dev/kvm').openSync(mode: .append).closeSync();
+    return true;
+  } on FileSystemException {
+    return false;
   }
 }
 
@@ -248,9 +293,8 @@ Future<RandomAccessFile> _slot(Directory cache) async {
   }
 }
 
-/// Builds the builder image once for its inputs. Other runs wait on the
-/// same lock. The tag is a hash of the inputs.
-Future<String> _builder(Directory cache, File linux, Directory bow) async {
+/// The builder image tag: a hash of every input of the builder image.
+Future<String> _builderTag(Directory bow) async {
   final config = File('${bow.path}/kunit/.kunitconfig').readAsStringSync();
   final key = await _sha256(
     [
@@ -262,7 +306,18 @@ Future<String> _builder(Directory cache, File linux, Directory bow) async {
       config,
     ].join('\n'),
   );
-  final tag = 'tnx-dm-bow-kunit:${key.substring(0, 12)}';
+  return 'tnx-dm-bow-kunit:${key.substring(0, 12)}';
+}
+
+/// Builds the builder image once for its inputs. Other runs wait on the
+/// same lock. The Linux archive is fetched only when the image is missing.
+Future<String> _builder(
+  Directory cache,
+  Directory bow,
+  Future<File> Function() fetchLinux,
+) async {
+  final config = File('${bow.path}/kunit/.kunitconfig').readAsStringSync();
+  final tag = await _builderTag(bow);
   // Check first without the lock: a build of another image must not make
   // runs whose image already exists wait.
   final ready = await Process.run('docker', ['image', 'inspect', tag]);
@@ -273,6 +328,7 @@ Future<String> _builder(Directory cache, File linux, Directory bow) async {
     final inspect = await Process.run('docker', ['image', 'inspect', tag]);
     if (inspect.exitCode == 0) return tag;
     stderr.writeln('Building $tag once (about a minute)...');
+    final linux = await fetchLinux();
     final context = Directory.systemTemp.createTempSync('tnx-bow-builder-');
     try {
       // A hard link avoids a copy; both are in the user's home volume.

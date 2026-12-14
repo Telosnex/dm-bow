@@ -54,13 +54,21 @@ g++ -std=c++17 -O2 -o bow-recover src/bow-recover.cpp
 ## Tests
 
 ```sh
-dart kunit/run.dart        # KUnit in an arm64 QEMU VM, 16 KiB pages (needs Docker and QEMU)
+dart kunit/run.dart        # KUnit in an arm64 QEMU VM, 16 KiB pages (needs Docker, QEMU and Dart)
 recovery_test/run.sh       # recovery host tests (needs Docker)
 ```
 
 `dart kunit/run.dart upstream/dm-bow.c` runs the same tests against Android's driver, to show which ones fail without the fixes.
 
+The KUnit VM uses HVF on macOS. On arm64 Linux it uses KVM when `/dev/kvm` can be opened, otherwise TCG (`-cpu max`, slower but still 16 KiB pages). `KUNIT_ACCEL=hvf|kvm|tcg` overrides the choice.
+
 Telosnex also tests the module with the stock Raspberry Pi kernel in VMs, including crash replay with power cuts at every write. Those tests depend on the Telosnex image and are not in this repository.
+
+## CI
+
+GitHub Actions runs both test sets on every push and pull request (`.github/workflows/ci.yml`), on `ubuntu-24.04-arm`. The KUnit builder image, which holds the built kernel tree, is cached under its tag, a hash of every pinned input (`dart kunit/run.dart --builder-key`). The recovery test image is cached the same way.
+
+A weekly job (`.github/workflows/upstream_watch.yml`, also started by hand) runs `dart upstream/watch.dart`. It fails when Android changes `drivers/md/dm-bow.c` on `android-mainline` or `Checkpoint.cpp` on vold `main`. The recorded hashes are in `upstream/watch.json`. After reviewing a change, port what is needed, update the copy in `upstream/`, and record the new hash.
 
 ## Status
 

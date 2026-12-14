@@ -1,0 +1,16 @@
+{
+  "note": "SHA-256 of each watched file on its branch when last checked. Both equal the pinned copies in this directory. On 2026-12-14, dm-bow.c on android-mainline matched our base 58e1a36bc54cdd07a88ad6196c92340ba2797a9f.",
+  "checked": "2026-12-14",
+  "files": [
+    {
+      "name": "dm-bow.c",
+      "url": "https://android.googlesource.com/kernel/common/+/refs/heads/android-mainline/drivers/md/dm-bow.c?format=TEXT",
+      "sha256": "d3a271aa0bb0416bc733e8e592f705834a27e98d4890c9aa37011c7dba68e60b"
+    },
+    {
+      "name": "Checkpoint.cpp",
+      "url": "https://android.googlesource.com/platform/system/vold/+/refs/heads/main/Checkpoint.cpp?format=TEXT",
+      "sha256": "73461c8fe1c328b48b094c489ac7279a3101ea02979c26349172eadb7dc2c439"
+    }
+  ]
+}

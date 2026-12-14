@@ -1,0 +1,124 @@
+name: CI
+
+# Runs the recovery host tests and the KUnit tests on every push and pull
+# request. Both run on an arm64 runner, so Docker builds arm64 images natively.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  recovery:
+    name: Recovery host tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # run.sh tags the image with a hash of the Dockerfile.
+      - name: Image tag
+        id: image
+        run: echo "tag=tnx-bow-recovery-test:$(sha256sum recovery_test/Dockerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore image
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/recovery-image.tar
+          key: recovery-image-${{ runner.arch }}-${{ steps.image.outputs.tag }}
+
+      - name: Load image
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/recovery-image.tar"
+
+      - name: Run recovery tests
+        run: recovery_test/run.sh
+
+      - name: Export image
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          TAG: ${{ steps.image.outputs.tag }}
+        run: docker save -o "$RUNNER_TEMP/recovery-image.tar" "$TAG"
+
+      - name: Save image
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/recovery-image.tar
+          key: recovery-image-${{ runner.arch }}-${{ steps.image.outputs.tag }}
+
+  kunit:
+    name: KUnit (arm64, 16 KiB pages)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+        with:
+          sdk: 3.14.2
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends qemu-system-arm > /dev/null
+          qemu-system-aarch64 --version | head -1
+
+      # Use KVM when the runner exposes it; run.dart falls back to TCG.
+      - name: Allow KVM
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+              sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          else
+            echo 'No /dev/kvm; KUnit runs under TCG.'
+          fi
+
+      # The tag is a hash of every pinned builder input (base image, Debian
+      # snapshot, packages, Linux archive, .kunitconfig, prepare script). The
+      # image holds the built kernel tree.
+      - name: Builder tag
+        id: builder
+        run: echo "tag=$(dart kunit/run.dart --builder-key)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore builder image
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kunit-builder.tar
+          key: kunit-builder-${{ runner.arch }}-${{ steps.builder.outputs.tag }}
+
+      - name: Load builder image
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: |
+          docker load -i "$RUNNER_TEMP/kunit-builder.tar"
+          rm "$RUNNER_TEMP/kunit-builder.tar"
+
+      - name: Run KUnit
+        run: dart kunit/run.dart
+
+      - name: Export builder image
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          TAG: ${{ steps.builder.outputs.tag }}
+        run: docker save -o "$RUNNER_TEMP/kunit-builder.tar" "$TAG"
+
+      - name: Save builder image
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kunit-builder.tar
+          key: kunit-builder-${{ runner.arch }}-${{ steps.builder.outputs.tag }}
