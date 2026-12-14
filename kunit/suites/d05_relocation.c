@@ -427,6 +427,125 @@ static void d05_relocation_entry_new(struct kunit *test)
 	d05_rollover_fault(test, D05_LIVE, D05_NEW, 4);
 }
 
+/* ---- A second relocation in one trial ---- */
+
+/* The first write to the live block moves it from block 1 to block 3. */
+static void d05_first_move(struct kunit *test)
+{
+	d05_activate(test);
+	KUNIT_ASSERT_EQ(test, d05_prepare(test, D05_LIVE), BLK_STS_OK);
+	KUNIT_ASSERT_EQ(test, d05_bc(test)->log_sector->sector0,
+			(sector_t)3 * SECTORS_PER_TEST_BLOCK);
+}
+
+/*
+ * A write to the new live block moves it again, to block 4. The copy must
+ * hold the block-0 data written to block 3 after the first move, the head
+ * must name block 4, and both moves stay in the log, unchecked.
+ */
+static void d05_second_relocation(struct kunit *test)
+{
+	struct bow_context *bc = d05_bc(test);
+	struct d05_disk *d = d05_disk();
+	struct log_sector *ls = d05_disk_head(d);
+
+	d05_first_move(test);
+	/* A block-0 write that landed on block 3 after the first move. */
+	memset(d->disk[3], D05_NEW_BYTE, BLOCK_BYTES);
+	KUNIT_ASSERT_EQ(test, d05_prepare(test, 3), BLK_STS_OK);
+	KUNIT_EXPECT_FALSE(test, bc->failed);
+	KUNIT_EXPECT_EQ(test, bc->log_sector->sector0,
+			(sector_t)4 * SECTORS_PER_TEST_BLOCK);
+	KUNIT_EXPECT_EQ(test, ls->sector0, (sector_t)4 * SECTORS_PER_TEST_BLOCK);
+	KUNIT_ASSERT_EQ(test, ls->count, 3U);
+	KUNIT_EXPECT_EQ(test, ls->entries[1].source,
+			(u64)D05_LIVE * SECTORS_PER_TEST_BLOCK);
+	KUNIT_EXPECT_EQ(test, ls->entries[1].dest, 3ULL * SECTORS_PER_TEST_BLOCK);
+	KUNIT_EXPECT_EQ(test, ls->entries[2].source, 3ULL * SECTORS_PER_TEST_BLOCK);
+	KUNIT_EXPECT_EQ(test, ls->entries[2].dest, 4ULL * SECTORS_PER_TEST_BLOCK);
+	KUNIT_EXPECT_EQ(test, ls->entries[1].size, BLOCK_BYTES | ENTRY_UNCHECKED);
+	KUNIT_EXPECT_EQ(test, ls->entries[2].size, BLOCK_BYTES | ENTRY_UNCHECKED);
+	KUNIT_EXPECT_EQ(test, ls->entries[2].checksum, 0U);
+	KUNIT_EXPECT_EQ(test, d->disk[4][0], D05_NEW_BYTE);
+	KUNIT_EXPECT_EQ(test, d->disk[4][BLOCK_BYTES - 1], D05_NEW_BYTE);
+	KUNIT_EXPECT_EQ(test, d->cached & (BIT(3) | BIT(4)), 0UL);
+	/* The commit writes the data of the second live block to block 0. */
+	KUNIT_EXPECT_EQ(test, state_store(&bc->kobj_holder.kobj, NULL, "2", 1), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bc->state), COMMITTED);
+	KUNIT_EXPECT_EQ(test, d->disk[0][0], D05_NEW_BYTE);
+	KUNIT_EXPECT_EQ(test, d->disk[0][BLOCK_BYTES - 1], D05_NEW_BYTE);
+}
+
+/*
+ * Fail the nth read or flush of the second move, with or without a log
+ * rollover. The write must fail, latch the context and leave a head that
+ * names an intact live block.
+ */
+static void d05_second_fault(struct kunit *test, bool rollover,
+			     enum d05_fault fault, unsigned int n)
+{
+	struct d05_disk *d = d05_disk();
+	u8 *old_head = kunit_kzalloc(test, BLOCK_BYTES, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, old_head);
+	memset(d->disk[7], 0x77, BLOCK_BYTES);
+	d05_first_move(test);
+	if (rollover)
+		d05_fill_log(test);
+	memcpy(old_head, d->disk[0], BLOCK_BYTES);
+	d->reads = d->news = d->flushes = d->nheads = 0;
+	if (fault == D05_READ)
+		d->fail_read = n;
+	else if (fault == D05_NEW)
+		d->fail_new = n;
+	else
+		d->fail_flush = n;
+	KUNIT_EXPECT_NE(test, d05_prepare(test, 3), BLK_STS_OK);
+	d05_expect_recoverable(test, old_head);
+	KUNIT_EXPECT_EQ(test, d->disk[7][0], 0x77);
+	d05_expect_blocked(test);
+}
+
+static void d05_second_source_read(struct kunit *test)
+{
+	d05_second_fault(test, false, D05_READ, 1);
+}
+
+static void d05_second_copy_flush(struct kunit *test)
+{
+	d05_second_fault(test, false, D05_FLUSH, 1);
+}
+
+static void d05_second_entry_flush(struct kunit *test)
+{
+	d05_second_fault(test, false, D05_FLUSH, 2);
+}
+
+static void d05_second_rollover_copy_flush(struct kunit *test)
+{
+	d05_second_fault(test, true, D05_FLUSH, 1);
+}
+
+static void d05_second_rollover_head_copy_flush(struct kunit *test)
+{
+	d05_second_fault(test, true, D05_FLUSH, 2);
+}
+
+static void d05_second_rollover_head_flush(struct kunit *test)
+{
+	d05_second_fault(test, true, D05_FLUSH, 3);
+}
+
+static void d05_second_rollover_entry_flush(struct kunit *test)
+{
+	d05_second_fault(test, true, D05_FLUSH, 4);
+}
+
+static void d05_second_rollover_entry_new(struct kunit *test)
+{
+	d05_second_fault(test, true, D05_NEW, 4);
+}
+
 /* ---- Block-0 I/O in flight during relocation and commit ---- */
 
 /*
@@ -651,6 +770,15 @@ static struct kunit_case d05_cases[] = {
 	KUNIT_CASE(d05_relocation_rollover_head_flush),
 	KUNIT_CASE(d05_relocation_entry_flush),
 	KUNIT_CASE(d05_relocation_entry_new),
+	KUNIT_CASE(d05_second_relocation),
+	KUNIT_CASE(d05_second_source_read),
+	KUNIT_CASE(d05_second_copy_flush),
+	KUNIT_CASE(d05_second_entry_flush),
+	KUNIT_CASE(d05_second_rollover_copy_flush),
+	KUNIT_CASE(d05_second_rollover_head_copy_flush),
+	KUNIT_CASE(d05_second_rollover_head_flush),
+	KUNIT_CASE(d05_second_rollover_entry_flush),
+	KUNIT_CASE(d05_second_rollover_entry_new),
 	KUNIT_CASE(d05_drain_write_before_relocation),
 	KUNIT_CASE(d05_drain_read_before_relocation),
 	KUNIT_CASE(d05_drain_split_write),
