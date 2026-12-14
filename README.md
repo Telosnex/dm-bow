@@ -58,7 +58,7 @@ dart kunit/run.dart        # KUnit in an arm64 QEMU VM, 16 KiB pages (needs Dock
 recovery_test/run.sh       # recovery host tests (needs Docker)
 ```
 
-`dart kunit/run.dart upstream/dm-bow.c` runs the same tests against Android's driver, to show which ones fail without the fixes.
+`upstream/dm-bow.c` is Android's driver, kept for comparison. The KUnit tests use fields that only our fork has, so they do not build against it.
 
 The KUnit VM uses HVF on macOS. On arm64 Linux it uses KVM when `/dev/kvm` can be opened, otherwise TCG (`-cpu max`, slower but still 16 KiB pages). `KUNIT_ACCEL=hvf|kvm|tcg` overrides the choice.
 
