@@ -104,9 +104,13 @@ extern "C" int __wrap_fsync(int fd) {
 }
 
 namespace r03 {
+// The restore that runs under the model. B04 points it at another recovery
+// version, so a cut left by one version is resumed by the other.
+Status (*restoreWith)(const Image&) = [](const Image& image) { return image.restoreJ(); };
+
 Status restore(Model& model) {
     UseModel use(model);
-    return model.image.restoreJ();
+    return restoreWith(model.image);
 }
 
 // Two pages; two newer records read and then overwrite the same backup,
@@ -272,6 +276,7 @@ size_t run() {
 }
 }  // namespace r03
 
+#ifndef R03_NO_MAIN
 int main() {
     try {
         const auto cuts = r03::run();
@@ -282,3 +287,4 @@ int main() {
         return 1;
     }
 }
+#endif
