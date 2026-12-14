@@ -64,6 +64,8 @@ The KUnit VM uses HVF on macOS. On arm64 Linux it uses KVM when `/dev/kvm` can b
 
 Telosnex also tests the module with the stock Raspberry Pi kernel in VMs, including crash replay with power cuts at every write. Those tests depend on the Telosnex image and are not in this repository.
 
+To move to a new kernel, follow `KERNEL_UPGRADE.md`.
+
 ## CI
 
 GitHub Actions runs both test sets on every push and pull request (`.github/workflows/ci.yml`), on `ubuntu-24.04-arm`. The KUnit builder image, which holds the built kernel tree, is cached under its tag, a hash of every pinned input (`dart kunit/run.dart --builder-key`). The recovery test image is cached the same way.
